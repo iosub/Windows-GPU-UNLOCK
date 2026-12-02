@@ -51,6 +51,12 @@ static EFI_HANDLE Self,OwnDevice,WindowsImage;
 static EFI_HANDLE UnlockImage;
 #ifdef GU_WINDOWS_IF_UNTOUCHED
 static BOOLEAN NoUnlockImage;
+/* Unattended boot: this image stops only while the unlock image has not reported a clean end.
+ * Every other failure has left the GPU as firmware set it, and goes on to Windows. */
+static BOOLEAN UnlockUnclean,WindowsTried;
+/* Same mark as unlock/port.h: left before the cold reset that follows an unclean unlock. */
+static EFI_GUID FailedUnlockGuid={0x6b1f3c2e,0x4d5a,0x4e7b,{0x9a,0x31,0x5c,0x0e,0x7d,0x22,0xa4,0x18}};
+#define GU_FAILED_UNLOCK_NAME L"GpuUnlockFailed"
 #endif
 #endif
 static EFI_FILE_PROTOCOL *Root,*Log;
@@ -173,18 +179,29 @@ static EFI_STATUS Record(VOID *Context,const char *Event,EFI_STATUS Status) {
 #ifdef GU_FULL_UNLOCK
   if(Status!=EFI_SUCCESS)ScreenStatus(Event,Status);
 #endif
+#if defined(GU_WINDOWS_IF_UNTOUCHED) && !defined(GU_FULL_UNLOCK) && !defined(GU_DIAGNOSTIC_ONLY)
+  /* The log is a record here, not a gate: a full or unwritable volume must not stop the boot. */
+  if(!Log)return EFI_SUCCESS;
+#else
   if(!Log)return EFI_DEVICE_ERROR;
+#endif
   while(*Event && n<100)text[n++]=*Event++;
   const char *label=" status=0x";while(*label)text[n++]=*label++;
   for(int i=15;i>=0;i--)text[n++]="0123456789abcdef"[((UINT64)Status>>(i*4))&15];
   text[n++]='\r';text[n++]='\n';UINTN written=n;
   EFI_STATUS s=Log->Write(Log,&written,text);
+#if defined(GU_WINDOWS_IF_UNTOUCHED) && !defined(GU_FULL_UNLOCK) && !defined(GU_DIAGNOSTIC_ONLY)
+  if(s==EFI_SUCCESS)(void)Log->Flush(Log);
+  return EFI_SUCCESS;
+#else
   if(s!=EFI_SUCCESS || written!=n)return EFI_DEVICE_ERROR;
   return Log->Flush(Log);
+#endif
 }
 #ifndef GU_DIAGNOSTIC_ONLY
 static EFI_STATUS LoadUnlock(VOID) {
   EFI_FILE_PROTOCOL *file=NULL;
+  if(!Root)return EFI_NOT_READY;
 #ifdef GU_HEADLESS_RESEARCH
   EFI_STATUS s=Root->Open(Root,&file,L"\\EFI\\WindowsGPUUnlock\\UNLOCK-HEADLESS.EFI",EFI_FILE_MODE_READ,0);
 #elif defined(GU_AUTOMATIC_BOOT)
@@ -239,7 +256,12 @@ static EFI_STATUS Prepare(VOID *Context) {
 #endif
   s=FindPartition(&GuWindowsPartition,&windows);
   if(s!=EFI_SUCCESS || windows==own)return EFI_COMPROMISED_DATA;
-  s=OpenLog();if(s!=EFI_SUCCESS)return s;
+  s=OpenLog();
+#if defined(GU_WINDOWS_IF_UNTOUCHED) && !defined(GU_FULL_UNLOCK) && !defined(GU_DIAGNOSTIC_ONLY)
+  /* All hundred names taken, or the volume refuses a new file: go on without a log. */
+  if(s!=EFI_SUCCESS){Log=NULL;s=EFI_SUCCESS;}
+#endif
+  if(s!=EFI_SUCCESS)return s;
   s=Record(NULL,"internal-handoff-v1",EFI_SUCCESS);if(s!=EFI_SUCCESS)return s;
 #ifndef GU_DIAGNOSTIC_ONLY
   s=LoadUnlock();
@@ -262,33 +284,56 @@ static EFI_STATUS Prepare(VOID *Context) {
 #ifndef GU_FULL_UNLOCK
 static EFI_STATUS Select(VOID *Context,BOOLEAN *Skip) {
   (void)Context;*Skip=FALSE;
-  if(!Table->ConIn)return EFI_UNSUPPORTED;
-  EFI_STATUS s=Table->ConIn->Reset(Table->ConIn,FALSE);if(s!=EFI_SUCCESS)return s;
 #ifdef GU_WINDOWS_IF_UNTOUCHED
+  /* Esc is a courtesy to whoever is at the keyboard. No keyboard, or one that fails, is no reason to stop. */
   if(NoUnlockImage){*Skip=TRUE;return EFI_SUCCESS;}
+  /* The last boot ended in an unclean unlock and reset itself: clear the mark and start Windows
+     only, so a failure that repeats cannot become a reset loop. The boot after this one tries again. */
+  if(Table->RuntimeServices && Table->RuntimeServices->GetVariable && Table->RuntimeServices->SetVariable) {
+    UINT8 mark=0;UINTN bytes=sizeof(mark);
+    EFI_STATUS found=Table->RuntimeServices->GetVariable(GU_FAILED_UNLOCK_NAME,&FailedUnlockGuid,NULL,&bytes,&mark);
+    if(found==EFI_SUCCESS || found==EFI_BUFFER_TOO_SMALL) {
+      EFI_STATUS cleared=Table->RuntimeServices->SetVariable(GU_FAILED_UNLOCK_NAME,&FailedUnlockGuid,0,0,NULL);
+      (void)Record(NULL,"skip-after-unclean-unlock-mark-cleared",cleared);
+      Say(L"The last unlock attempt ended unclean. Starting Windows without the unlock.\r\n");
+      *Skip=TRUE;return EFI_SUCCESS;
+    }
+  }
+  if(!Table->ConIn || !Table->ConIn->ReadKeyStroke)return EFI_SUCCESS;
+  if(Table->ConIn->Reset)(void)Table->ConIn->Reset(Table->ConIn,FALSE);
   Say(L"Windows GPU UNLOCK: Esc within 3 seconds for Windows only. No key needed.\r\n");
   for(UINTN i=0;i<30;i++) {
+    EFI_INPUT_KEY key;EFI_STATUS s=Table->ConIn->ReadKeyStroke(Table->ConIn,&key);
+    if(s==EFI_SUCCESS && (key.ScanCode==0x17 || key.UnicodeChar==27)){*Skip=TRUE;return EFI_SUCCESS;}
+    if(s!=EFI_SUCCESS && s!=EFI_NOT_READY)return EFI_SUCCESS;
+    (void)Table->BootServices->Stall(100000);
+  }
+  return EFI_SUCCESS;
 #else
+  if(!Table->ConIn)return EFI_UNSUPPORTED;
+  EFI_STATUS s=Table->ConIn->Reset(Table->ConIn,FALSE);if(s!=EFI_SUCCESS)return s;
   Say(L"Windows GPU UNLOCK: press Esc within 5 seconds for Windows only.\r\nOtherwise the unlock application opens and still requires U once.\r\n");
   for(UINTN i=0;i<50;i++) {
-#endif
     EFI_INPUT_KEY key;s=Table->ConIn->ReadKeyStroke(Table->ConIn,&key);
     if(s==EFI_SUCCESS && (key.ScanCode==0x17 || key.UnicodeChar==27)){*Skip=TRUE;return EFI_SUCCESS;}
     if(s!=EFI_SUCCESS && s!=EFI_NOT_READY)return s;
     s=Table->BootServices->Stall(100000);if(s!=EFI_SUCCESS)return s;
   }
   return EFI_SUCCESS;
+#endif
 }
 #endif
 static EFI_STATUS Unlock(VOID *Context) {
   (void)Context;
 #ifdef GU_WINDOWS_IF_UNTOUCHED
+  UnlockUnclean=TRUE;
   EFI_STATUS s=Table->BootServices->StartImage(UnlockImage,NULL,NULL);
   if(s==EFI_NOT_STARTED) {
+    UnlockUnclean=FALSE;
     Say(L"GPU not touched. Starting Windows without the unlock.\r\n");
-    EFI_STATUS logged=Record(NULL,"unlock-skipped-gpu-untouched",s);
-    return logged;
+    return Record(NULL,"unlock-skipped-gpu-untouched",s);
   }
+  if(s==EFI_SUCCESS)UnlockUnclean=FALSE;
   return s;
 #else
   return Table->BootServices->StartImage(UnlockImage,NULL,NULL);
@@ -374,7 +419,13 @@ static EFI_STATUS FullWindows(VOID *Context) {
 static EFI_STATUS Windows(VOID *Context) {
   (void)Context;
   Say(L"Starting Windows Boot Manager directly. No reset.\r\n");
+#if defined(GU_WINDOWS_IF_UNTOUCHED) && !defined(GU_FULL_UNLOCK) && !defined(GU_DIAGNOSTIC_ONLY)
+  (void)CloseBootFiles(NULL,NULL);
+  if(!WindowsImage)return EFI_NOT_FOUND;
+  WindowsTried=TRUE;
+#else
   EFI_STATUS s=CloseBootFiles(NULL,NULL);if(s!=EFI_SUCCESS)return s;
+#endif
   return Table->BootServices->StartImage(WindowsImage,NULL,NULL);
 }
 #endif
@@ -422,11 +473,20 @@ static EFI_STATUS DetachConsole(VOID *Context) {
 #endif
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
   Table=St;Self=Image;
+#if defined(GU_WINDOWS_IF_UNTOUCHED) && !defined(GU_FULL_UNLOCK) && !defined(GU_DIAGNOSTIC_ONLY)
+  /* Nothing has run yet: hand back to the firmware BootOrder (next: Windows Boot Manager). */
+  if(!St || !St->BootServices)return EFI_NOT_STARTED;
+  if(St->BootServices->SetWatchdogTimer(0,0,0,NULL)!=EFI_SUCCESS)return EFI_NOT_STARTED;
+  EFI_LOADED_IMAGE_PROTOCOL *loaded=NULL;
+  EFI_STATUS s=St->BootServices->HandleProtocol(Image,&LoadedGuid,(VOID **)&loaded);
+  if(s!=EFI_SUCCESS || !loaded)return EFI_NOT_STARTED;
+#else
   if(!St || !St->BootServices)Stop();
   if(St->BootServices->SetWatchdogTimer(0,0,0,NULL)!=EFI_SUCCESS)Stop();
   EFI_LOADED_IMAGE_PROTOCOL *loaded=NULL;
   EFI_STATUS s=St->BootServices->HandleProtocol(Image,&LoadedGuid,(VOID **)&loaded);
   if(s!=EFI_SUCCESS || !loaded)Stop();
+#endif
   OwnDevice=loaded->DeviceHandle;
 #ifdef GU_FULL_UNLOCK
   GU_FULL_FLOW_OPS ops={NULL,Prepare,FullChoice,FullCapture,FullRelease,FullVerifyCold,Unlock,Windows,FullWindows,Record};
@@ -448,6 +508,31 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
 #else
   GU_HANDOFF_OPS ops={NULL,Prepare,Select,Record,Unlock,Windows};
   s=GuHandoffFlow(&ops);
+#endif
+#if defined(GU_WINDOWS_IF_UNTOUCHED) && !defined(GU_FULL_UNLOCK) && !defined(GU_DIAGNOSTIC_ONLY)
+  /* Unattended boot. Unless the unlock image ended unclean, the GPU is either as firmware set it
+   * or cleanly unlocked: start Windows if that was not tried, else return to the firmware
+   * BootOrder (next: Windows Boot Manager). Only an unclean unlock still stops. */
+  if(!UnlockUnclean) {
+    (void)Record(NULL,"handoff-failed-windows-next",s);
+    Say(L"Handoff failed with the GPU untouched or cleanly unlocked. Going on to Windows.\r\n");
+    if(WindowsImage && !WindowsTried)(void)Windows(NULL);
+    (void)CloseBootFiles(NULL,NULL);
+    return EFI_NOT_STARTED;
+  }
+  /* The unlock image returned an error after touching the GPU. Windows must not start on that,
+   * and nobody may be there to press the button: mark, cold reset, and the next boot starts
+   * Windows only. Without the mark there is no reset, since it could repeat forever. */
+  (void)Record(NULL,"handoff-unclean-cold-reset",s);
+  if(St->RuntimeServices && St->RuntimeServices->SetVariable && St->RuntimeServices->ResetSystem) {
+    UINT8 one=1;
+    if(St->RuntimeServices->SetVariable(GU_FAILED_UNLOCK_NAME,&FailedUnlockGuid,
+        EFI_VARIABLE_NON_VOLATILE|EFI_VARIABLE_BOOTSERVICE_ACCESS,1,&one)==EFI_SUCCESS) {
+      Say(L"\r\nUnlock ended unclean. Cold reset in 5 seconds; the next boot starts Windows without the unlock.\r\n");
+      (void)St->BootServices->Stall(5000000);
+      St->RuntimeServices->ResetSystem(EfiResetCold,EFI_ABORTED,0,NULL);
+    }
+  }
 #endif
   (void)Record(NULL,"handoff-stopped",s);
 #ifdef GU_FULL_UNLOCK

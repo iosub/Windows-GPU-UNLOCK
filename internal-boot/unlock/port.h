@@ -14,6 +14,9 @@
 #define GU_AMD_BUS 0U
 #define GU_AMD_DEVICE 2U
 #define GU_AMD_PATH_TO_PARENT 18U
+/* Mark left before the cold reset that follows an unclean unlock; boot/handoff.c reads and clears it. */
+#define GU_FAILED_UNLOCK_NAME L"GpuUnlockFailed"
+#define GU_FAILED_UNLOCK_GUID {0x6b1f3c2e,0x4d5a,0x4e7b,{0x9a,0x31,0x5c,0x0e,0x7d,0x22,0xa4,0x18}}
 #else
 #define GU_AMD_ID 0x164e1002U
 #define GU_AMD_SUBSYSTEM 0x88771043U

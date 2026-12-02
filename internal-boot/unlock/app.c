@@ -87,6 +87,10 @@ static BOOLEAN AmdGopParent(EFI_DEVICE_PATH_PROTOCOL *Path) {
   return !EFI_ERROR(status) && id==GU_AMD_ID && subsystem==GU_AMD_SUBSYSTEM;
 }
 #endif
+#if defined(GU_PROFILE_Z890_3090_DELL) && !defined(GU_HEADLESS_RESEARCH)
+/* 0: not yet checked. 1: the one Intel display. 2: no display on any adapter. */
+static UINT8 DisplayLatch;
+#endif
 static BOOLEAN DisplayCheck(VOID) {
 #ifdef GU_HEADLESS_RESEARCH
   return GuHeadlessCheck() && GuLogReady();
@@ -95,6 +99,20 @@ static BOOLEAN DisplayCheck(VOID) {
   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION physical={0},forwarded={0};BOOLEAN forwarding=FALSE;
   EFI_STATUS status=Gu.bs->LocateHandleBuffer(ByProtocol,&GopGuid,NULL,&count,&handles);
   GuLog("GOP enumeration: status=%#llx handles=%zu\n",(unsigned long long)status,(size_t)count);
+#ifdef GU_PROFILE_Z890_3090_DELL
+  /* Powered on with no display awake (glasses off, remote restart): this firmware publishes no GOP
+     at all, so the RTX drives no display either. Allowed here, and latched: every later check of
+     this run must see the same, a display that was there must stay and none may appear. */
+  if(status==EFI_NOT_FOUND && !count && DisplayLatch!=1) {
+    if(handles)GuFree(handles);
+    DisplayLatch=2;GuLogText("GOP result: no display on any adapter; headless attempt allowed on this profile.\n");
+    return GuLogReady();
+  }
+  if(DisplayLatch==2) {
+    if(handles)GuFree(handles);
+    GuLogText("GOP result: a display appeared after a headless start; refused.\n");return FALSE;
+  }
+#endif
   if(EFI_ERROR(status) || !handles || !count || count>16){if(handles)GuFree(handles);return FALSE;}
   for(UINTN i=0;i<count;i++) {
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop=NULL;EFI_DEVICE_PATH_PROTOCOL *path=NULL;
@@ -147,7 +165,11 @@ static BOOLEAN DisplayCheck(VOID) {
     GuLog("GOP console forwarded AMD match=%u\n",match);valid=valid && match;
   }
   GuFree(handles);GuLog("GOP result: valid=%u amd_physical=%zu\n",valid,(size_t)intel);
-  return valid && intel==1 && GuLogReady();
+  valid=valid && intel==1 && GuLogReady();
+#ifdef GU_PROFILE_Z890_3090_DELL
+  if(valid)DisplayLatch=1;
+#endif
+  return valid;
 #endif
 }
 static EFI_STATUS ReadConfig(UINT32 *Config) {
@@ -387,6 +409,22 @@ static EFI_STATUS Arm(VOID) {
 }
 static VOID Halt(VOID) {
   Gu.retained=TRUE;
+#if defined(GU_PROFILE_Z890_3090_DELL) && !defined(GU_HEADLESS_RESEARCH)
+  /* Unattended machine: nobody may be there to press the button. Windows must not start on this
+     state, so leave a mark and cold-reset; the reset returns the GPU to power-on state and HANDOFF,
+     seeing the mark, clears it and starts Windows without another attempt. No mark, no reset: a
+     reset without it could repeat the attempt forever. Nothing is closed or freed on the way. */
+  if(Table && Table->RuntimeServices && Table->RuntimeServices->SetVariable && Table->RuntimeServices->ResetSystem) {
+    static EFI_GUID guard=GU_FAILED_UNLOCK_GUID;UINT8 one=1;
+    EFI_STATUS marked=Table->RuntimeServices->SetVariable(GU_FAILED_UNLOCK_NAME,&guard,
+      EFI_VARIABLE_NON_VOLATILE|EFI_VARIABLE_BOOTSERVICE_ACCESS,1,&one);
+    if(marked==EFI_SUCCESS) {
+      GuLogText("STOP: cleanup cannot be proven. Cold reset in 5 seconds; the next boot starts Windows without the unlock.\n");
+      Gu.bs->Stall(5000000);
+      Table->RuntimeServices->ResetSystem(EfiResetCold,EFI_ABORTED,0,NULL);
+    }
+  }
+#endif
   GuLogText("STOP: cleanup cannot be proven. Resources remain reserved.\nPOWER OFF using the physical power button; do not continue to Windows.\n");
   /* No ResetSystem, ExitBootServices, retry, protocol close or memory release. */
   for(;;)Gu.bs->Stall(1000000);
@@ -425,6 +463,9 @@ static VOID ReleaseHalt(EFI_STATUS Status,BOOLEAN Attempted) {
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
   if(!St || !St->BootServices || !St->RuntimeServices)return EFI_INVALID_PARAMETER;
   Table=St;GuInit(St->BootServices,NULL);Gu.image=Image;Gu.display_check=DisplayCheck;
+#if defined(GU_PROFILE_Z890_3090_DELL) && !defined(GU_HEADLESS_RESEARCH)
+  DisplayLatch=0;
+#endif
 #ifdef GU_HEADLESS_RESEARCH
   GuHeadlessReset(St);
 #endif
