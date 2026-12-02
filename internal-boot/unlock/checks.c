@@ -180,7 +180,9 @@ int GuDisplayPath(const EFI_DEVICE_PATH_PROTOCOL *Path, UINTN MaxBytes) {
     if (NodeLength(Bytes, MaxBytes) != sizeof(ACPI_ADR_DEVICE_PATH) ||
         Bytes[0] != ACPI_DEVICE_PATH || Bytes[1] != ACPI_ADR_DP ||
 #ifdef GU_PROFILE_Z890_3090_DELL
-        Read32(Bytes + 4) != 0x80013341U) return 0;
+        /* Any output of the Intel iGPU at 00:02.0: the glasses move between its USB-C ports, and which
+           connector carries the picture changes nothing about the RTX. 0x80013341 was the first captured. */
+        (Read32(Bytes + 4) & 0x80000000U) == 0) return 0;
 #else
         Read32(Bytes + 4) != 0x80010300U) return 0;
 #endif

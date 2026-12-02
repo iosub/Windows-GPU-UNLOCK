@@ -127,6 +127,10 @@ static BOOLEAN DisplayCheck(VOID) {
     GuLog("GOP[%u] path_status=%#llx route=%d framebuffer=%#llx bytes=%zu mode=%u max_mode=%u info_bytes=%zu console=%u\n",
       (unsigned)i,(unsigned long long)status,route,(unsigned long long)mode->FrameBufferBase,
       (size_t)mode->FrameBufferSize,mode->Mode,mode->MaxMode,(size_t)mode->SizeOfInfo,(unsigned)(handles[i]==Table->ConsoleOutHandle));
+#ifdef GU_PROFILE_Z890_3090_DELL
+    /* Route 1 has proved the shape PciRoot/Pci(2,0)/ADR: the address sits 22 bytes in. */
+    if(route==1){UINT32 adr;memcpy(&adr,(const UINT8 *)path+22,sizeof(adr));GuLog("GOP[%u] Intel output address=%#x\n",(unsigned)i,adr);}
+#endif
     if((status==EFI_UNSUPPORTED || status==EFI_NOT_FOUND) && !path && !mode->FrameBufferBase &&
        !mode->FrameBufferSize) {
       EFI_GRAPHICS_OUTPUT_MODE_INFORMATION info;

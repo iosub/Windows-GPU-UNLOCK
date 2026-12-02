@@ -36,7 +36,7 @@ int main(void) {
   Check(!GuCheckConfig(C, 0, 2, 0, 0, &Caps), "memory decode off refused");
   Check(GuDisplayPath(PATH(Intel), sizeof(Intel)) == 1, "captured Intel GOP is the display");
   Check(GuDisplayPath(PATH(Amd), sizeof(Amd)) != 1, "AMD route is not the display here");
-  Check(GuDisplayPath(PATH(OtherAdr), sizeof(OtherAdr)) != 1, "other display address refused");
+  Check(GuDisplayPath(PATH(OtherAdr), sizeof(OtherAdr)) == 1, "another output of the same Intel GOP is the display too");
   Check(GuDisplayPath(PATH(OtherDevice), sizeof(OtherDevice)) != 1, "other PCI device refused");
   Check(GuDisplayPath(PATH(Rtx), sizeof(Rtx)) != 1, "the RTX is never the display");
   printf("%u checks, %u failures\n", Checks, Failures);
